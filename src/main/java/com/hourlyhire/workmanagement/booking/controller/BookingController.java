@@ -14,7 +14,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-@RestControllerAdvice
+
 @RestController
 @RequestMapping("/api/v1/bookings")
 @Tag(name = "09 Booking Management", description = "APIs for managing worker bookings")
@@ -146,6 +146,35 @@ public class BookingController {
 
         return ResponseEntity.ok(
                 bookingService.getMyBookings()
+        );
+    }
+    // Worker starts an accepted booking
+    @Operation(
+            summary = "Start booking. Access: WORKER",
+            description = "Allows the assigned worker to start an accepted booking."
+    )
+    @PreAuthorize("hasRole('WORKER')")
+    @PutMapping("/{bookingId}/start")
+    public ResponseEntity<BookingResponse> startBooking(
+            @PathVariable Long bookingId) {
+
+        return ResponseEntity.ok(
+                bookingService.startBooking(bookingId)
+        );
+    }
+
+    // Worker completes an in-progress booking
+    @Operation(
+            summary = "Complete booking. Access: WORKER",
+            description = "Allows the assigned worker to complete an in-progress booking."
+    )
+    @PreAuthorize("hasRole('WORKER')")
+    @PutMapping("/{bookingId}/complete")
+    public ResponseEntity<BookingResponse> completeBooking(
+            @PathVariable Long bookingId) {
+
+        return ResponseEntity.ok(
+                bookingService.completeBooking(bookingId)
         );
     }
 

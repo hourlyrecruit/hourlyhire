@@ -14,7 +14,7 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/v1/earnings")
-@Tag(name = "11 Earnings Management", description = "APIs for calculating and viewing worker earnings")
+@Tag(name = "12 Earnings Management", description = "APIs for calculating and viewing worker earnings")
 @RequiredArgsConstructor
 public class EarningsController {
 

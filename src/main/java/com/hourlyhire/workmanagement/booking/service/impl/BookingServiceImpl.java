@@ -4,10 +4,17 @@ package com.hourlyhire.workmanagement.booking.service.impl;
 import com.hourlyhire.authentication.enums.Role;
 import com.hourlyhire.security.jwt.AuthenticatedUser;
 import com.hourlyhire.shared.exception.ResourceNotFoundException;
+
 import com.hourlyhire.workforce.entity.EmployerProfile;
 import com.hourlyhire.workforce.entity.WorkerProfile;
+import com.hourlyhire.workforce.entity.WorkerAvailability;
+import com.hourlyhire.workforce.enums.AvailabilityType;
+import com.hourlyhire.workforce.enums.ProfileStatus;
+import com.hourlyhire.workforce.enums.VerificationStatus;
 import com.hourlyhire.workforce.repository.EmployerProfileRepository;
 import com.hourlyhire.workforce.repository.WorkerProfileRepository;
+import com.hourlyhire.workforce.repository.WorkerAvailabilityRepository;
+
 import com.hourlyhire.workmanagement.booking.dto.request.BookingRequest;
 import com.hourlyhire.workmanagement.booking.dto.response.BookingResponse;
 import com.hourlyhire.workmanagement.booking.entity.Booking;
@@ -22,6 +29,8 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.List;
 
 @Service
@@ -31,19 +40,32 @@ public class BookingServiceImpl implements BookingService {
     private final BookingRepository bookingRepository;
     private final EmployerProfileRepository employerProfileRepository;
     private final WorkerProfileRepository workerProfileRepository;
+    private final WorkerAvailabilityRepository workerAvailabilityRepository;
     private final BookingMapper bookingMapper;
+
+    private static final List<BookingStatus> BLOCKING_STATUSES = List.of(
+            BookingStatus.PENDING,
+            BookingStatus.ACCEPTED,
+            BookingStatus.IN_PROGRESS
+    );
 
     public BookingServiceImpl(
             BookingRepository bookingRepository,
             EmployerProfileRepository employerProfileRepository,
             WorkerProfileRepository workerProfileRepository,
+            WorkerAvailabilityRepository workerAvailabilityRepository,
             BookingMapper bookingMapper) {
 
         this.bookingRepository = bookingRepository;
         this.employerProfileRepository = employerProfileRepository;
         this.workerProfileRepository = workerProfileRepository;
+        this.workerAvailabilityRepository = workerAvailabilityRepository;
         this.bookingMapper = bookingMapper;
     }
+
+    // =====================================================
+    // AUTHENTICATION HELPERS
+    // =====================================================
 
     private WorkerProfile getAuthenticatedWorker() {
 
@@ -63,8 +85,7 @@ public class BookingServiceImpl implements BookingService {
 
         return workerProfileRepository.findByUserAccount_Id(user.id())
                 .orElseThrow(() ->
-                        new IllegalArgumentException("Worker profile not found")
-                );
+                        new IllegalArgumentException("Worker profile not found"));
     }
 
     private EmployerProfile getAuthenticatedEmployer() {
@@ -79,7 +100,8 @@ public class BookingServiceImpl implements BookingService {
 
         if (user.role() != Role.EMPLOYER) {
             throw new AccessDeniedException(
-                    "Only employers can manage bookings");
+                    "Only employers can manage bookings"
+            );
         }
 
         return employerProfileRepository.findByUserAccount_Id(user.id())
@@ -87,19 +109,171 @@ public class BookingServiceImpl implements BookingService {
                         new IllegalArgumentException("Employer profile not found"));
     }
 
+    // =====================================================
+    // BOOKING VALIDATION
+    // =====================================================
+    private void validateBookingTime(BookingRequest request) {
 
+        LocalDate workDate = request.getWorkDate();
+        LocalTime startTime = request.getStartTime();
+        LocalTime endTime = request.getEndTime();
+
+        if (workDate == null || startTime == null || endTime == null) {
+            throw new IllegalArgumentException(
+                    "Work date, start time and end time are required"
+            );
+        }
+
+        if (workDate.isBefore(LocalDate.now())) {
+            throw new IllegalArgumentException(
+                    "Booking date cannot be in the past"
+            );
+        }
+
+        if (!endTime.isAfter(startTime)) {
+            throw new IllegalArgumentException(
+                    "End time must be after start time"
+            );
+        }
+    }
+
+    private void validateWorkerEligibility(WorkerProfile worker) {
+
+        if (worker.getProfileStatus() != ProfileStatus.ACTIVE) {
+            throw new IllegalStateException(
+                    "Worker profile is not active"
+            );
+        }
+
+        if (worker.getVerificationStatus() != VerificationStatus.VERIFIED) {
+            throw new IllegalStateException(
+                    "Worker profile is not verified"
+            );
+        }
+
+        if (!worker.isDiscoverable()) {
+            throw new IllegalStateException(
+                    "Worker is not available for discovery and booking"
+            );
+        }
+    }
+
+    private void validateWorkerAvailability(
+            WorkerProfile worker,
+            BookingRequest request) {
+
+        Long workerProfileId = worker.getId();
+
+        LocalDate workDate = request.getWorkDate();
+        LocalTime requestedStart = request.getStartTime();
+        LocalTime requestedEnd = request.getEndTime();
+
+        // Step 1: Check whether date-specific records exist.
+        List<WorkerAvailability> dateAvailability =
+                workerAvailabilityRepository
+                        .findByWorkerProfile_IdAndAvailabilityTypeAndAvailableDate(
+                                workerProfileId,
+                                AvailabilityType.DATE_SPECIFIC,
+                                workDate
+                        );
+
+        // Step 2: Use date-specific availability if configured.
+        if (!dateAvailability.isEmpty()) {
+
+            boolean available = dateAvailability.stream()
+                    .anyMatch(slot ->
+                            slot.isAvailable()
+                                    && !slot.getStartTime().isAfter(requestedStart)
+                                    && !slot.getEndTime().isBefore(requestedEnd)
+                    );
+
+            if (!available) {
+                throw new IllegalStateException(
+                        "Worker is not available for the requested date and time"
+                );
+            }
+
+            return;
+        }
+
+        // Step 3: Fall back to weekly availability.
+        List<WorkerAvailability> weeklyAvailability =
+                workerAvailabilityRepository
+                        .findByWorkerProfile_IdAndAvailabilityTypeAndDayOfWeek(
+                                workerProfileId,
+                                AvailabilityType.WEEKLY,
+                                workDate.getDayOfWeek()
+                        );
+
+        boolean available = weeklyAvailability.stream()
+                .anyMatch(slot ->
+                        slot.isAvailable()
+                                && !slot.getStartTime().isAfter(requestedStart)
+                                && !slot.getEndTime().isBefore(requestedEnd)
+                );
+
+        if (!available) {
+            throw new IllegalStateException(
+                    "Worker is not available for the requested date and time"
+            );
+        }
+    }
+
+    private void validateNoOverlappingBooking(
+            WorkerProfile worker,
+            BookingRequest request,
+            Long excludedBookingId) {
+
+        boolean overlappingBooking =
+                bookingRepository.existsOverlappingBooking(
+                        worker.getId(),
+                        request.getWorkDate(),
+                        request.getStartTime(),
+                        request.getEndTime(),
+                        BLOCKING_STATUSES,
+                        excludedBookingId
+                );
+
+        if (overlappingBooking) {
+            throw new IllegalStateException(
+                    "Worker already has a booking during the requested time"
+            );
+        }
+    }
+
+    private void validateWorkerForBooking(
+            WorkerProfile worker,
+            BookingRequest request,
+            Long excludedBookingId) {
+
+        validateBookingTime(request);
+
+        validateWorkerEligibility(worker);
+
+        validateWorkerAvailability(worker, request);
+
+        validateNoOverlappingBooking(
+                worker,
+                request,
+                excludedBookingId
+        );
+    }
+
+    // =====================================================
+    // CREATE BOOKING
+    // =====================================================
 
     @Override
     public BookingResponse createBooking(BookingRequest request) {
 
-        // Get authenticated employer
         EmployerProfile employer = getAuthenticatedEmployer();
 
-        // Find selected worker
         WorkerProfile worker = workerProfileRepository
                 .findById(request.getWorkerProfileId())
                 .orElseThrow(() ->
                         new IllegalArgumentException("Worker profile not found"));
+
+        validateWorkerForBooking(worker, request, null);
 
         Booking booking = new Booking();
 
@@ -119,6 +293,9 @@ public class BookingServiceImpl implements BookingService {
         return bookingMapper.toResponse(savedBooking);
     }
 
+    // =====================================================
+    // GET BOOKING BY ID
+    // =====================================================
 
     @Override
     @Transactional(readOnly = true)
@@ -129,16 +306,22 @@ public class BookingServiceImpl implements BookingService {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
-                               "", "Booking not found: " + bookingId));
+                                "",
+                                "Booking not found: " + bookingId
+                        ));
 
-        if (!booking.getEmployerProfile().getId()
-                .equals(employer.getId())) {
+        if (!booking.getEmployerProfile().getId().equals(employer.getId())) {
             throw new AccessDeniedException(
-                    "You cannot access this booking");
+                    "You cannot access this booking"
+            );
         }
 
         return bookingMapper.toResponse(booking);
     }
+
+    // =====================================================
+    // GET ALL EMPLOYER BOOKINGS
+    // =====================================================
 
     @Override
     @Transactional(readOnly = true)
@@ -153,6 +336,10 @@ public class BookingServiceImpl implements BookingService {
                 .toList();
     }
 
+    // =====================================================
+    // UPDATE BOOKING
+    // =====================================================
+
     @Override
     public BookingResponse updateBooking(
             Long bookingId,
@@ -163,13 +350,15 @@ public class BookingServiceImpl implements BookingService {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
                         new IllegalArgumentException(
-                                "Booking not found: " + bookingId));
+                                "Booking not found: " + bookingId
+                        ));
 
-        if (!booking.getEmployerProfile().getId()
-                .equals(employer.getId())) {
+        if (!booking.getEmployerProfile().getId().equals(employer.getId())) {
             throw new AccessDeniedException(
-                    "You cannot update this booking");
+                    "You cannot update this booking"
+            );
         }
+
         if (booking.getStatus() != BookingStatus.PENDING) {
             throw new IllegalStateException(
                     "Only pending bookings can be updated"
@@ -179,8 +368,10 @@ public class BookingServiceImpl implements BookingService {
         WorkerProfile worker = workerProfileRepository
                 .findById(request.getWorkerProfileId())
                 .orElseThrow(() ->
-                        new IllegalArgumentException(
-                                "Worker profile not found"));
+                        new IllegalArgumentException("Worker profile not found"));
+
+        // Exclude the current booking from overlap validation.
+        validateWorkerForBooking(worker, request, booking.getId());
 
         booking.setWorkerProfile(worker);
         booking.setJobTitle(request.getJobTitle());
@@ -196,6 +387,10 @@ public class BookingServiceImpl implements BookingService {
         return bookingMapper.toResponse(updatedBooking);
     }
 
+    // =====================================================
+    // DELETE BOOKING
+    // =====================================================
+
     @Override
     public void deleteBooking(Long bookingId) {
 
@@ -204,13 +399,15 @@ public class BookingServiceImpl implements BookingService {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
                         new IllegalArgumentException(
-                                "Booking not found: " + bookingId));
+                                "Booking not found: " + bookingId
+                        ));
 
-        if (!booking.getEmployerProfile().getId()
-                .equals(employer.getId())) {
+        if (!booking.getEmployerProfile().getId().equals(employer.getId())) {
             throw new AccessDeniedException(
-                    "You cannot delete this booking");
+                    "You cannot delete this booking"
+            );
         }
+
         if (booking.getStatus() != BookingStatus.PENDING) {
             throw new IllegalStateException(
                     "Only pending bookings can be deleted"
@@ -220,34 +417,51 @@ public class BookingServiceImpl implements BookingService {
         bookingRepository.delete(booking);
     }
 
+    // =====================================================
+    // ACCEPT BOOKING
+    // =====================================================
 
     @Override
     public BookingResponse acceptBooking(Long bookingId) {
 
-        // Get authenticated worker
         WorkerProfile worker = getAuthenticatedWorker();
 
-        // Find booking
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
-                        new IllegalArgumentException("Booking not found: " + bookingId)
-                );
+                        new IllegalArgumentException(
+                                "Booking not found: " + bookingId
+                        ));
 
-        // Verify worker ownership
+        // Verify booking ownership.
         if (!booking.getWorkerProfile().getId().equals(worker.getId())) {
             throw new AccessDeniedException(
                     "You are not authorized to accept this booking"
             );
         }
 
-        // Only pending bookings can be accepted
+        // Only pending bookings can be accepted.
         if (booking.getStatus() != BookingStatus.PENDING) {
             throw new IllegalStateException(
                     "Only pending bookings can be accepted"
             );
         }
 
-        // Update booking status
+        // Rebuild the request using the existing booking details.
+        BookingRequest request = new BookingRequest();
+
+        request.setWorkerProfileId(worker.getId());
+        request.setWorkDate(booking.getWorkDate());
+        request.setStartTime(booking.getStartTime());
+        request.setEndTime(booking.getEndTime());
+
+        // Revalidate eligibility, availability and booking conflicts.
+        validateWorkerForBooking(
+                worker,
+                request,
+                booking.getId()
+        );
+
+        // Accept booking.
         booking.setStatus(BookingStatus.ACCEPTED);
 
         Booking updatedBooking = bookingRepository.save(booking);
@@ -255,77 +469,77 @@ public class BookingServiceImpl implements BookingService {
         return bookingMapper.toResponse(updatedBooking);
     }
 
+    // =====================================================
+    // REJECT BOOKING
+    // =====================================================
+
     @Override
     public BookingResponse rejectBooking(Long bookingId) {
 
-        // Get authenticated worker
         WorkerProfile worker = getAuthenticatedWorker();
 
-        // Find booking
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
-                        new IllegalArgumentException("Booking not found: " + bookingId)
-                );
+                        new IllegalArgumentException(
+                                "Booking not found: " + bookingId
+                        ));
 
-        // Verify worker ownership
         if (!booking.getWorkerProfile().getId().equals(worker.getId())) {
             throw new AccessDeniedException(
                     "You are not authorized to reject this booking"
             );
         }
 
-        // Only pending bookings can be rejected
         if (booking.getStatus() != BookingStatus.PENDING) {
             throw new IllegalStateException(
                     "Only pending bookings can be rejected"
             );
         }
 
-        // Update booking status
         booking.setStatus(BookingStatus.REJECTED);
 
         Booking updatedBooking = bookingRepository.save(booking);
 
         return bookingMapper.toResponse(updatedBooking);
     }
+
+    // =====================================================
+    // GET MY BOOKINGS
+    // =====================================================
+
     @Override
     @Transactional(readOnly = true)
     public List<BookingResponse> getMyBookings() {
 
-        // Get the currently authenticated worker
         WorkerProfile worker = getAuthenticatedWorker();
 
-        // Find all bookings assigned to this worker
         List<Booking> bookings =
                 bookingRepository.findAllByWorkerProfile_Id(worker.getId());
 
-        // Convert entities into response DTOs
         return bookings.stream()
                 .map(bookingMapper::toResponse)
                 .toList();
     }
+
+    // =====================================================
+    // CANCEL BOOKING
+    // =====================================================
+
     @Override
-    @Transactional
     public BookingResponse cancelBooking(Long bookingId) {
 
-        // Get authenticated employer
         EmployerProfile employer = getAuthenticatedEmployer();
 
-        // Find booking
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() ->
                         new IllegalArgumentException("Booking not found"));
 
-        // Verify booking belongs to authenticated employer
-        if (!booking.getEmployerProfile().getId()
-                .equals(employer.getId())) {
-
-            throw new org.springframework.security.access.AccessDeniedException(
+        if (!booking.getEmployerProfile().getId().equals(employer.getId())) {
+            throw new AccessDeniedException(
                     "You are not authorized to cancel this booking"
             );
         }
 
-        // Allow cancellation only for PENDING or ACCEPTED bookings
         if (booking.getStatus() != BookingStatus.PENDING
                 && booking.getStatus() != BookingStatus.ACCEPTED) {
 
@@ -334,13 +548,69 @@ public class BookingServiceImpl implements BookingService {
             );
         }
 
-        // Update booking status
         booking.setStatus(BookingStatus.CANCELLED);
 
-        // Save booking
         Booking cancelledBooking = bookingRepository.save(booking);
 
         return bookingMapper.toResponse(cancelledBooking);
     }
+    @Override
+    public BookingResponse startBooking(Long bookingId) {
 
+        WorkerProfile worker = getAuthenticatedWorker();
+
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() ->
+                        new IllegalArgumentException(
+                                "Booking not found: " + bookingId
+                        ));
+
+        if (!booking.getWorkerProfile().getId().equals(worker.getId())) {
+            throw new AccessDeniedException(
+                    "You are not authorized to start this booking"
+            );
+        }
+
+        if (booking.getStatus() != BookingStatus.ACCEPTED) {
+            throw new IllegalStateException(
+                    "Only accepted bookings can be started"
+            );
+        }
+
+        booking.setStatus(BookingStatus.IN_PROGRESS);
+
+        return bookingMapper.toResponse(
+                bookingRepository.save(booking)
+        );
+    }
+
+    @Override
+    public BookingResponse completeBooking(Long bookingId) {
+
+        WorkerProfile worker = getAuthenticatedWorker();
+
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() ->
+                        new IllegalArgumentException(
+                                "Booking not found: " + bookingId
+                        ));
+
+        if (!booking.getWorkerProfile().getId().equals(worker.getId())) {
+            throw new AccessDeniedException(
+                    "You are not authorized to complete this booking"
+            );
+        }
+
+        if (booking.getStatus() != BookingStatus.IN_PROGRESS) {
+            throw new IllegalStateException(
+                    "Only in-progress bookings can be completed"
+            );
+        }
+
+        booking.setStatus(BookingStatus.COMPLETED);
+
+        return bookingMapper.toResponse(
+                bookingRepository.save(booking)
+        );
+    }
 }
