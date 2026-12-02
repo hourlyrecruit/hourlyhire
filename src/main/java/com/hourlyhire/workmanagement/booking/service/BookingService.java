@@ -23,4 +23,7 @@ public interface BookingService {
     // Get all bookings assigned to the authenticated worker
     List<BookingResponse> getMyBookings();
     BookingResponse cancelBooking(Long bookingId);
+    BookingResponse startBooking(Long bookingId);
+
+    BookingResponse completeBooking(Long bookingId);
 }

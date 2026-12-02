@@ -22,7 +22,7 @@ import java.util.List;
 @RestController
 @RequestMapping("/api/v1/work-hours")
 @Tag(
-        name = "10 Work Hours Management",
+        name = "11 Work Hours Management",
         description = "APIs for submitting, reviewing, approving, rejecting and correcting worker working hours"
 )
 public class WorkHourSubmissionController {
