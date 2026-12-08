@@ -35,3 +35,5 @@ build/
 # Local development configuration
 .env
 .env
+
+.run/
